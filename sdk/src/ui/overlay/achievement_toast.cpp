@@ -25,33 +25,34 @@ AchievementToastDialog::AchievementToastDialog(ImGuiDrawer* drawer,
 AchievementToastDialog::~AchievementToastDialog() {}
 
 void AchievementToastDialog::Push(const rex::system::AchievementEvent& event) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  queue_.push_back({event, std::chrono::steady_clock::now()});
+  // App notifications already arrive on the UI thread. Direct callers may also be guest threads.
+  imgui_drawer()->app_context().CallInUIThreadSynchronous([this, &event] {
+    queue_.push_back({event, std::nullopt});
+    imgui_drawer()->AddDialog(this);
+  });
 }
 
 void AchievementToastDialog::OnDraw(ImGuiIO& io) {
   auto now = std::chrono::steady_clock::now();
 
-  PendingToast toast;
   float age = 0.0f;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    while (!queue_.empty()) {
-      if (!queue_.front().visible_since) {
-        queue_.front().visible_since = now;
-      }
-      age = std::chrono::duration<float>(now - *queue_.front().visible_since).count();
-      if (age >= kDisplaySeconds) {
-        queue_.pop_front();
-      } else {
-        break;
-      }
+  while (!queue_.empty()) {
+    auto& since = queue_.front().visible_since;
+    if (!since) {
+      since = now;
     }
-    if (queue_.empty()) {
-      return;
+    age = std::chrono::duration<float>(now - *since).count();
+    if (age < kDisplaySeconds) {
+      break;
     }
-    toast = queue_.front();
+    queue_.pop_front();
   }
+  if (queue_.empty()) {
+    // A registered ImGui dialog requests another presentation even when it draws nothing.
+    imgui_drawer()->RemoveDialog(this);
+    return;
+  }
+  const auto& toast = queue_.front();
 
   float alpha = 1.0f;
   if (age < 0.3f)
