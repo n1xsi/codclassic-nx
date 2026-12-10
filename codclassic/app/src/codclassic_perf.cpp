@@ -39,6 +39,7 @@ namespace {
 constexpr uint32_t kTileRects = 0x82FAE8B4;  // 3 x {x1, y1, x2, y2}
 constexpr uint32_t kTileCount = 3;
 constexpr uint32_t kFullHeight = 720;
+constexpr uint32_t kPackedClearEnabled = 0x82275764;
 }  // namespace
 
 extern "C" REX_FUNC(__imp__sub_82191138);
@@ -46,7 +47,12 @@ extern "C" REX_FUNC(__imp__sub_82216F38);
 extern "C" REX_FUNC(__imp__sub_8221BE40);
 
 REX_HOOK_RAW(sub_82191138) {
-  if (!REXCVAR_GET(codclassic_msaa)) {
+  const bool msaa = REXCVAR_GET(codclassic_msaa);
+  // sub_8221AB10 uses a half-width 4x surface for tile-aligned clears. With 1x scene targets
+  // that transfers color and depth in both directions. Zero selects the guest's native-size
+  // rectangle clear at 0x8221AD64. Restore the original flag (1) when initializing 4x MSAA.
+  REX_STORE_U32(kPackedClearEnabled, msaa ? 1u : 0u);
+  if (!msaa) {
     // Width as the game chose it (1280, or 960 for 4:3), full height, the same rect three times so
     // that every reader of the table (sub_82191078 takes the largest) sees one full-screen tile.
     const uint32_t width = REX_LOAD_U32(kTileRects + 8);
@@ -57,8 +63,8 @@ REX_HOOK_RAW(sub_82191138) {
       REX_STORE_U32(r + 8, width);
       REX_STORE_U32(r + 12, kFullHeight);
     }
-    REXLOG_INFO("codclassic: rendering {}x{} without MSAA tiling (codclassic_msaa = false)", width,
-                kFullHeight);
+    REXLOG_INFO("codclassic: rendering {}x{} without MSAA tiling (codclassic_msaa = false), "
+                "single-sample clears", width, kFullHeight);
   }
   __imp__sub_82191138(ctx, base);
 }

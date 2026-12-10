@@ -465,15 +465,15 @@ void ReXApp::LaunchModule() {
     /*
      * The achievements notification is created when needed, not at startup.
      *
-     * An ImGuiDialog registers itself in the ImGuiDrawer in its constructor and stays there for its
-     * whole life. And as soon as the Presenter sees one UI drawer registered, it stops presenting from
+     * An ImGuiDialog registers itself in the ImGuiDrawer in its constructor. As soon as the
+     * Presenter sees one UI drawer registered, it stops presenting from
      * the game thread and asks the UI thread to paint, which coalesces the requests: the mailbox ends
      * up discarding half of the frames with their GPU work already done.
      *
      * Measured on the console: this dialog (which draws nothing until an achievement pops) was created
      * 0.7 s after startup and dragged presentation down from ~18 to ~9 images per second for the whole
-     * session. By creating it only when the first event arrives, the game presents every frame it
-     * renders.
+     * session. Create it on the first event. The default toast unregisters itself when its queue
+     * drains, so subsequent gameplay can present directly again.
      */
     if (achievement_notification_listener_ == 0 && runtime_ && runtime_->kernel_state()) {
       achievement_notification_listener_ = achievements().RegisterNotificationCallback(
