@@ -208,6 +208,9 @@ class BaseHeap {
   // Queries information about the given region of pages.
   bool QueryRegionInfo(uint32_t base_address, HeapAllocationInfo* out_info);
 
+  // Checks commitment and current protection bits for the page containing address.
+  bool IsPageCommitted(uint32_t address, uint32_t required_protect);
+
   // Queries the size of the region containing the given address.
   bool QuerySize(uint32_t address, uint32_t* out_size);
 

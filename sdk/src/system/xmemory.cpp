@@ -1840,6 +1840,17 @@ bool BaseHeap::QueryRegionInfo(uint32_t base_address, HeapAllocationInfo* out_in
   return true;
 }
 
+bool BaseHeap::IsPageCommitted(uint32_t address, uint32_t required_protect) {
+  const uint32_t page = (address - heap_base_) >> page_size_shift_;
+  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  if (page >= page_table_.size()) {
+    return false;
+  }
+  const auto& entry = page_table_[page];
+  return (entry.state & kMemoryAllocationCommit) &&
+         (entry.current_protect & required_protect) == required_protect;
+}
+
 bool BaseHeap::QuerySize(uint32_t address, uint32_t* out_size) {
   uint32_t page_number = (address - heap_base_) >> page_size_shift_;
   if (page_number > page_table_.size()) {
