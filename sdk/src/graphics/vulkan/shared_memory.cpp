@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -21,16 +22,23 @@
 #include <rex/graphics/vulkan/shared_memory.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/platform.h>
 #include <rex/ui/vulkan/util.h>
+
+#include "shared_memory_upload_cache.h"
+
+REXCVAR_DEFINE_BOOL(vulkan_skip_unchanged_uploads, false, "GPU/Vulkan",
+                    "Compare guest pages with their last upload before copying them again")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
                     "Use sparse shared memory on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-#include <rex/platform.h>
 #if REX_PLATFORM_SWITCH
 // Counters for the Switch profiler (switch_perf.cpp).
-extern "C" void RexSwitchPerfCount(unsigned id);
+extern "C" bool RexSwitchPerfCompareUploads();
+extern "C" bool RexSwitchPerfForceFullUploads();
 extern "C" void RexSwitchPerfAdd(unsigned id, uint64_t value);
 #endif
 
@@ -49,6 +57,19 @@ VulkanSharedMemory::~VulkanSharedMemory() {
 
 bool VulkanSharedMemory::Initialize() {
   InitializeCommon();
+  bool compare = REXCVAR_GET(vulkan_skip_unchanged_uploads);
+#if REX_PLATFORM_SWITCH
+  compare = compare || RexSwitchPerfCompareUploads();
+#endif
+  if (compare && (size_t(1) << page_size_log2()) >= SharedMemoryUploadCache::kPageSize) {
+    upload_cache_.reset(new (std::nothrow) SharedMemoryUploadCache);
+    active_upload_cache_ = upload_cache_.get();
+    if (upload_cache_) {
+      REXGPU_INFO("Vulkan shared memory: byte-verified upload cache enabled");
+    } else {
+      REXGPU_WARN("Could not allocate shared memory upload cache");
+    }
+  }
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -177,6 +198,8 @@ bool VulkanSharedMemory::Initialize() {
 }
 
 void VulkanSharedMemory::Shutdown(bool from_destructor) {
+  active_upload_cache_ = nullptr;
+  upload_cache_.reset();
   upload_buffer_pool_.reset();
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -196,18 +219,46 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
   }
 }
 
+void VulkanSharedMemory::ClearCache() {
+  if (upload_cache_) {
+    upload_cache_->Clear();
+  }
+  SharedMemory::ClearCache();
+}
+
+void VulkanSharedMemory::InvalidateGpuMemory() {
+  if (upload_cache_) {
+    upload_cache_->Clear();
+  }
+  SharedMemory::InvalidateAllPages();
+}
+
 void VulkanSharedMemory::CompletedSubmissionUpdated() {
   upload_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
 }
 
 void VulkanSharedMemory::EndSubmission() {
   upload_buffer_pool_->FlushWrites();
+#if REX_PLATFORM_SWITCH
+  // Latch the profiler's A/B mode between submissions, including during loading.
+  if (upload_cache_) {
+    auto* next_cache = RexSwitchPerfForceFullUploads() ? nullptr : upload_cache_.get();
+    if (next_cache && !active_upload_cache_) {
+      next_cache->Clear();
+    }
+    active_upload_cache_ = next_cache;
+  }
+#endif
 }
 
 void VulkanSharedMemory::Use(Usage usage, std::pair<uint32_t, uint32_t> written_range) {
   written_range.first = std::min(written_range.first, kBufferSize);
   written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
   assert_true(usage != Usage::kRead || !written_range.second);
+  if (active_upload_cache_ && written_range.second && usage != Usage::kTransferDestination) {
+    // Resolves and shader memory exports can replace bytes without a CPU upload.
+    active_upload_cache_->Invalidate(written_range.first, written_range.second);
+  }
   if (last_usage_ != usage || last_written_range_.second) {
     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
     VkAccessFlags src_access_mask, dst_access_mask;
@@ -281,22 +332,8 @@ bool VulkanSharedMemory::UploadRanges(
     return true;
   }
 #if REX_PLATFORM_SWITCH
-  {
-    uint64_t pages = 0;
-    for (const auto& range : upload_page_ranges) {
-      pages += range.second;
-    }
-    RexSwitchPerfAdd(15, pages << page_size_log2());
-  }
+  uint64_t copied_bytes = 0, unchanged_bytes = 0;
 #endif
-  // upload_page_ranges are sorted, use them to determine the range for the
-  // ordering barrier.
-  Use(Usage::kTransferDestination,
-      std::make_pair(upload_page_ranges.front().first << page_size_log2(),
-                     (upload_page_ranges.back().first + upload_page_ranges.back().second -
-                      upload_page_ranges.front().first)
-                         << page_size_log2()));
-  command_processor_.SubmitBarriers(true);
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
   uint64_t submission_current = command_processor_.GetCurrentSubmission();
   bool successful = true;
@@ -316,10 +353,34 @@ bool VulkanSharedMemory::UploadRanges(
         successful = false;
         break;
       }
-      MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size), false);
-      std::memcpy(upload_buffer_mapping,
-                  memory().TranslatePhysical(upload_range_start << page_size_log2()),
-                  upload_buffer_size);
+      const uint32_t address = upload_range_start << page_size_log2();
+      const uint32_t pages = uint32_t(upload_buffer_size >> page_size_log2());
+      upload_range_start += pages;
+      upload_range_length -= pages;
+      // Arm write watches before either comparing or copying guest memory.
+      MakeRangeValid(address, uint32_t(upload_buffer_size), false);
+      const uint8_t* guest = memory().TranslatePhysical(address);
+      if (active_upload_cache_) {
+        if (!active_upload_cache_->Stage(address, guest, upload_buffer_size, upload_buffer_mapping)) {
+#if REX_PLATFORM_SWITCH
+          unchanged_bytes += upload_buffer_size;
+#endif
+          continue;
+        }
+      } else {
+        std::memcpy(upload_buffer_mapping, guest, upload_buffer_size);
+      }
+#if REX_PLATFORM_SWITCH
+      copied_bytes += upload_buffer_size;
+#endif
+      if (upload_buffer_previous == VK_NULL_HANDLE) {
+        // Keep the preceding render pass open if all requested bytes still match.
+        const uint32_t first = upload_page_ranges.front().first;
+        const auto& last = upload_page_ranges.back();
+        Use(Usage::kTransferDestination,
+            {first << page_size_log2(), (last.first + last.second - first) << page_size_log2()});
+        command_processor_.SubmitBarriers(true);
+      }
       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
         assert_true(upload_buffer_previous != VK_NULL_HANDLE);
         command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
@@ -329,11 +390,8 @@ bool VulkanSharedMemory::UploadRanges(
       upload_buffer_previous = upload_buffer;
       VkBufferCopy& upload_region = upload_regions_.emplace_back();
       upload_region.srcOffset = upload_buffer_offset;
-      upload_region.dstOffset = VkDeviceSize(upload_range_start << page_size_log2());
+      upload_region.dstOffset = address;
       upload_region.size = upload_buffer_size;
-      uint32_t upload_buffer_pages = uint32_t(upload_buffer_size >> page_size_log2());
-      upload_range_start += upload_buffer_pages;
-      upload_range_length -= upload_buffer_pages;
     }
     if (!successful) {
       break;
@@ -345,6 +403,14 @@ bool VulkanSharedMemory::UploadRanges(
                                    uint32_t(upload_regions_.size()), upload_regions_.data());
     upload_regions_.clear();
   }
+#if REX_PLATFORM_SWITCH
+  if (copied_bytes) {
+    RexSwitchPerfAdd(15, copied_bytes);
+  }
+  if (unchanged_bytes) {
+    RexSwitchPerfAdd(33, unchanged_bytes);
+  }
+#endif
   return successful;
 }
 

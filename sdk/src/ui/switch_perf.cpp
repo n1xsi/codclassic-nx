@@ -83,6 +83,20 @@ Result __real_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
 void __real_svcSleepThread(s64 nano);
 }
 
+// Read once for both the renderer and the reporting thread.
+extern "C" bool RexSwitchPerfCompareUploads() {
+  static const bool enabled = [] {
+    const std::string path = std::string(RexSwitchLogDir()) + "uploads_ab.flag";
+    FILE* flag = std::fopen(path.c_str(), "r");
+    if (!flag) {
+      return false;
+    }
+    std::fclose(flag);
+    return true;
+  }();
+  return enabled;
+}
+
 namespace {
 
 constexpr size_t kMaxThreads = 160;
@@ -105,7 +119,7 @@ constexpr u64 kReportSeconds = 10;
 constexpr u64 kStartDelayNs = 8000000000ULL;
 constexpr size_t kMaxSamples = 1 << 15;
 constexpr size_t kFrames = 10;
-constexpr unsigned kCounterCount = 33;
+constexpr unsigned kCounterCount = 34;
 // In <NRO folder>/logs/rex/ (switch_crash_hooks.c computes it at startup).
 std::string ReportPath() {
   return std::string(RexSwitchLogDir()) + "rex_perfil.log";
@@ -234,6 +248,7 @@ constexpr size_t kModeCount = sizeof(kModes) / sizeof(kModes[0]);
  * it rises most points to the culprit.
  */
 std::atomic<bool> g_ab_activas{false};
+std::atomic<bool> g_force_full_uploads{false};
 std::atomic<u32> g_skip_mask{0};
 
 extern "C" void RexSwitchPerfToggleAb(void) {
@@ -554,11 +569,12 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                  "     por fotograma: %.0f dibujados | tijera %.1f pantallas | %.1f envios | "
                  "%.1f resolves (%.2f pantallas) | transferencias: %.1f llamadas, %.1f render "
                  "targets, %.1f dibujados | %.1f texturas cargadas | %.2f MB de memoria "
-                 "compartida subida | pipelines creados en el intervalo: %.0f\n",
+                 "compartida subida | pipelines creados en el intervalo: %.0f | "
+                 "%.2f MB sin copiar (contenido identico)\n",
                  delta(5) / frames, delta(6) / frames / 921600.0, delta(7) / frames,
                  delta(9) / frames, delta(10) / frames / 921600.0, delta(11) / frames,
                  delta(12) / frames, delta(13) / frames, delta(14) / frames,
-                 delta(15) / frames / 1048576.0, delta(16));
+                 delta(15) / frames / 1048576.0, delta(16), delta(33) / frames / 1048576.0);
     std::fprintf(f,
                  "     dibujados por ancho de superficie: 1600+ %.0f | 1280-1599 %.0f | "
                  "640-1279 %.0f | 256-639 %.0f | menos de 256 %.0f\n",
@@ -830,6 +846,9 @@ void ProfilerMain(void*) {
     std::fclose(flag);
   }
 
+  // Optional same-scene comparison. Both modes draw the full image.
+  const bool compare_uploads = RexSwitchPerfCompareUploads();
+
   u64 counters_last[kCounterCount]{};
   for (unsigned i = 0; i < kCounterCount; ++i) {
     counters_last[i] = g_counters[i].load(std::memory_order_relaxed);
@@ -899,8 +918,13 @@ void ProfilerMain(void*) {
     // Once per second, FPS and resolution for the overlay (the profile report runs every 10 s).
     overlay.Paso(now, tick_freq, true);
     if (now - report_start >= kReportSeconds * tick_freq) {
-      Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name);
-      if (g_ab_activas.load(std::memory_order_relaxed)) {
+      const bool full_uploads = g_force_full_uploads.load(std::memory_order_relaxed);
+      const char* mode = compare_uploads ? (full_uploads ? "uploads-full" : "uploads-verified")
+                                         : kModes[mode_index].name;
+      Report(now - report_start, tick_freq, counters_last, mode);
+      if (compare_uploads) {
+        g_force_full_uploads.store(!full_uploads, std::memory_order_relaxed);
+      } else if (g_ab_activas.load(std::memory_order_relaxed)) {
         mode_index = (mode_index + 1) % kModeCount;
         g_skip_mask.store(kModes[mode_index].mask, std::memory_order_relaxed);
         if (mode_index == 0) {
@@ -1073,6 +1097,10 @@ void RexSwitchPerfIntervaloSwap(unsigned vblanks) {
   g_intervalo_swap.store(vblanks, std::memory_order_relaxed);
 }
 
+bool RexSwitchPerfForceFullUploads() {
+  return g_force_full_uploads.load(std::memory_order_relaxed);
+}
+
 void RexSwitchPerfCount(unsigned id) {
   if (id < kCounterCount) {
     g_counters[id].fetch_add(1, std::memory_order_relaxed);
@@ -1092,7 +1120,8 @@ void RexSwitchPerfCount(unsigned id) {
  * 12 render targets transferred, 13 transfer draws, 14 textures loaded,
  * 15 shared memory bytes uploaded, 16 pipelines created, 17 physical memory
  * chunks committed on touch, 18 chunks mapped into a view on touch,
- * 21 clipped audio samples, 22 audio buffers with a peak of 0.98 or more.
+ * 21 clipped audio samples, 22 audio buffers with a peak of 0.98 or more,
+ * 33 shared memory bytes skipped after an exact comparison.
  */
 void RexSwitchPerfAdd(unsigned id, u64 value) {
   if (id < kCounterCount) {

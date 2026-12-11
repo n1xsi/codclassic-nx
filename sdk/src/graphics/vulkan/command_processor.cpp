@@ -614,7 +614,7 @@ void VulkanCommandProcessor::ClearCaches() {
 
 void VulkanCommandProcessor::InvalidateGpuMemory() {
   if (shared_memory_) {
-    shared_memory_->InvalidateAllPages();
+    shared_memory_->InvalidateGpuMemory();
   }
 }
 

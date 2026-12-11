@@ -22,6 +22,7 @@
 namespace rex::graphics::vulkan {
 
 class VulkanCommandProcessor;
+class SharedMemoryUploadCache;
 
 class VulkanSharedMemory : public SharedMemory {
  public:
@@ -31,6 +32,9 @@ class VulkanSharedMemory : public SharedMemory {
 
   bool Initialize();
   void Shutdown(bool from_destructor = false);
+
+  void ClearCache() override;
+  void InvalidateGpuMemory();
 
   void CompletedSubmissionUpdated();
   void EndSubmission();
@@ -72,6 +76,8 @@ class VulkanSharedMemory : public SharedMemory {
 
   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
   std::vector<VkBufferCopy> upload_regions_;
+  std::unique_ptr<SharedMemoryUploadCache> upload_cache_;
+  SharedMemoryUploadCache* active_upload_cache_ = nullptr;
 };
 
 }  // namespace rex::graphics::vulkan
