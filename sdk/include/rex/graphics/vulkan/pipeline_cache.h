@@ -86,17 +86,17 @@ class VulkanPipelineCache {
 
   bool EnsureShadersTranslated(VulkanShader::VulkanTranslation* vertex_shader,
                                VulkanShader::VulkanTranslation* pixel_shader);
-  // TODO(Triang3l): Return a deferred creation handle.
-  bool ConfigurePipeline(
+  // An unavailable cached pipeline already failed creation. Later draws using
+  // it can be omitted without blocking presentation or reporting it again.
+  enum class PipelineStatus { kPending, kReady, kUnavailable, kFailed };
+  // The Vulkan handles may only be used when the pipeline is ready.
+  PipelineStatus ConfigurePipeline(
       VulkanShader::VulkanTranslation* vertex_shader, VulkanShader::VulkanTranslation* pixel_shader,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
       reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key, VkPipeline& pipeline_out,
-      const PipelineLayoutProvider*& pipeline_layout_out, void** pipeline_handle_out = nullptr);
+      const PipelineLayoutProvider*& pipeline_layout_out);
   bool IsCreatingPipelines() const;
-  void GetPipelineAndLayoutByHandle(void* handle, VkPipeline& pipeline_out,
-                                    const PipelineLayoutProvider*& pipeline_layout_out,
-                                    bool* is_placeholder_out = nullptr) const;
 
  private:
   REXPACKEDSTRUCT(ShaderStoredHeader, {
@@ -233,28 +233,20 @@ class VulkanPipelineCache {
   });
 
   struct Pipeline {
-    std::atomic<VkPipeline> pipeline{VK_NULL_HANDLE};
+    // One creator publishes both handles before marking this entry ready.
+    std::atomic<PipelineStatus> status{PipelineStatus::kPending};
+    VkPipeline pipeline = VK_NULL_HANDLE;
     // The layouts are owned by the VulkanCommandProcessor, and must not be
     // destroyed by it while the pipeline cache is active.
-    std::atomic<const PipelineLayoutProvider*> pipeline_layout{nullptr};
-    std::atomic<bool> is_placeholder{false};
-    Pipeline() = default;
-    Pipeline(const PipelineLayoutProvider* pipeline_layout_provider)
-        : pipeline_layout(pipeline_layout_provider) {}
-    Pipeline(const Pipeline& other)
-        : pipeline(other.pipeline.load(std::memory_order_acquire)),
-          pipeline_layout(other.pipeline_layout.load(std::memory_order_acquire)),
-          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {}
-    Pipeline& operator=(const Pipeline& other) {
-      if (this == &other) {
-        return *this;
+    const PipelineLayoutProvider* pipeline_layout = nullptr;
+
+    PipelineStatus Get(VkPipeline& pipeline_out, const PipelineLayoutProvider*& layout_out) const {
+      const PipelineStatus result = status.load(std::memory_order_acquire);
+      if (result == PipelineStatus::kReady) {
+        pipeline_out = pipeline;
+        layout_out = pipeline_layout;
       }
-      pipeline.store(other.pipeline.load(std::memory_order_acquire), std::memory_order_release);
-      pipeline_layout.store(other.pipeline_layout.load(std::memory_order_acquire),
-                            std::memory_order_release);
-      is_placeholder.store(other.is_placeholder.load(std::memory_order_acquire),
-                           std::memory_order_release);
-      return *this;
+      return result;
     }
   };
 
@@ -359,17 +351,17 @@ class VulkanPipelineCache {
   bool TryGetPipelineCreationArgumentsForDescription(
       const PipelineDescription& description,
       std::pair<const PipelineDescription, Pipeline>* pipeline,
-      PipelineCreationArguments& creation_arguments, bool for_placeholder = false);
+      PipelineCreationArguments& creation_arguments);
 
   // Can be called from creation threads - all needed data must be fully set up
   // at the point of the call: shaders must be translated, and the pipeline
   // layout and render pass object (unless dynamic rendering is used) must be
   // available.
-  bool EnsurePipelineCreated(const PipelineCreationArguments& creation_arguments,
-                             VkShaderModule fragment_shader_override = VK_NULL_HANDLE);
+  bool CreatePipeline(const PipelineCreationArguments& creation_arguments);
+  bool CreateVkPipeline(const PipelineCreationArguments& creation_arguments,
+                        VkPipeline& pipeline_out);
   void CreationThread(size_t thread_index);
   void CreateQueuedPipelinesOnProcessorThread();
-  void ProcessDeferredPipelineDestructions(bool force_all);
 
   VulkanCommandProcessor& command_processor_;
   const RegisterFile& register_file_;
@@ -415,7 +407,6 @@ class VulkanPipelineCache {
   // Empty depth-only pixel shader for writing to depth buffer using fragment
   // shader interlock when no Xenos pixel shader provided.
   VkShaderModule depth_only_fragment_shader_ = VK_NULL_HANDLE;
-  VkShaderModule placeholder_pixel_shader_ = VK_NULL_HANDLE;
   // Depth-only shaders for float24 emulation when no Xenos pixel shader is
   // provided in host render target mode.
   VkShaderModule depth_float24_truncate_fragment_shader_ = VK_NULL_HANDLE;
@@ -425,9 +416,6 @@ class VulkanPipelineCache {
 
   // Previously used pipeline, to avoid lookups if the state wasn't changed.
   const std::pair<const PipelineDescription, Pipeline>* last_pipeline_ = nullptr;
-  // <Submission index, pipeline>.
-  std::deque<std::pair<uint64_t, VkPipeline>> deferred_destroy_pipelines_;
-  std::mutex deferred_destroy_lock_;
 
   // Currently open shader storage path.
   std::filesystem::path shader_storage_cache_root_;

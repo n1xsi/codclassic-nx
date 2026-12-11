@@ -532,9 +532,8 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   static constexpr uint32_t kMaxFramesInFlight = 3;
   bool frame_open_ = false;
-  // Tracks whether any draw in the current frame used an async placeholder
-  // graphics pipeline and may have produced incomplete output.
-  bool frame_used_async_placeholder_pipeline_ = false;
+  // Hold the previous frame if a pending pipeline caused a guest draw to be skipped.
+  bool frame_skipped_pending_draw_ = false;
   // Guest frame index, since some transient resources can be reused across
   // submissions. Values updated in the beginning of a frame.
   uint64_t frame_current_ = 1;

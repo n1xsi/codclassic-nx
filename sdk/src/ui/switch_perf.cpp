@@ -147,6 +147,16 @@ size_t g_sample_count = 0;
 
 std::atomic<u64> g_counters[kCounterCount];
 
+struct QueueIntervals {
+  u32 count;
+  u32 over_100_ms;
+  u32 over_250_ms;
+  u64 max_ticks;
+};
+Mutex g_queue_interval_mutex{};
+QueueIntervals g_queue_intervals{};
+u64 g_last_queue_tick = 0;
+
 /*
  * Wrapped libnx calls (see the file header): how many, how much time inside and, where it makes
  * sense, how many bytes. They are constant-initialized, so they are valid even if someone calls
@@ -337,6 +347,11 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
             const char* mode) {
   const double seconds = double(elapsed_ticks) / double(tick_freq);
 
+  mutexLock(&g_queue_interval_mutex);
+  const QueueIntervals queue_intervals = g_queue_intervals;
+  g_queue_intervals = {};
+  mutexUnlock(&g_queue_interval_mutex);
+
   u64 counters_now[kCounterCount];
   for (unsigned i = 0; i < kCounterCount; ++i) {
     counters_now[i] = g_counters[i].load(std::memory_order_relaxed);
@@ -407,6 +422,10 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                                               : "sin probar"),
                 double(counters_now[20] - counters_last[20]) / seconds,
                 double(counters_now[19] - counters_last[19]) / seconds);
+  std::fprintf(f,
+               "     cola de la ventana: %u intervalos, %u >100 ms, %u >250 ms, maximo %.1f ms\n",
+               queue_intervals.count, queue_intervals.over_100_ms, queue_intervals.over_250_ms,
+               double(queue_intervals.max_ticks) * 1000.0 / double(tick_freq));
   // Work the game sends to the GPU, per presented frame. One screen is
   // 1280x720 = 921,600 pixels.
   const auto delta = [&](unsigned id) { return double(counters_now[id] - counters_last[id]); };
@@ -1000,6 +1019,20 @@ Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fenc
   }
   const Result rc = __real_nwindowQueueBuffer(nw, slot, fence);
   Anotar(kQueueBuffer, desde);
+  if (R_SUCCEEDED(rc)) {
+    mutexLock(&g_queue_interval_mutex);
+    const u64 now = armGetSystemTick();
+    if (g_last_queue_tick) {
+      const u64 ticks = now - g_last_queue_tick;
+      const u64 freq = armGetSystemTickFreq();
+      ++g_queue_intervals.count;
+      g_queue_intervals.over_100_ms += ticks > freq / 10;
+      g_queue_intervals.over_250_ms += ticks > freq / 4;
+      g_queue_intervals.max_ticks = std::max(g_queue_intervals.max_ticks, ticks);
+    }
+    g_last_queue_tick = now;
+    mutexUnlock(&g_queue_interval_mutex);
+  }
   return rc;
 }
 

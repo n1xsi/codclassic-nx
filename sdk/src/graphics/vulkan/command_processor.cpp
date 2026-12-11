@@ -65,7 +65,7 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_memexport, false, "GPU/Vulkan",
 
 REXCVAR_DEFINE_BOOL(vulkan_async_skip_incomplete_frames, true, "GPU/Vulkan",
                     "When async shader compilation is enabled, skip presenting frames that "
-                    "used placeholder pipelines to avoid visible flashing")
+                    "missed draws while a graphics pipeline was compiling")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(vulkan_submit_on_primary_buffer_end, true, "GPU/Vulkan",
@@ -2320,16 +2320,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
     return;
   }
 
-  bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
-                                            REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
-                                            frame_used_async_placeholder_pipeline_;
-  if (skip_present_due_async_placeholder) {
+  if (frame_skipped_pending_draw_ && REXCVAR_GET(vulkan_async_skip_incomplete_frames)) {
     static bool skipped_incomplete_frame_logged = false;
     if (!skipped_incomplete_frame_logged) {
       skipped_incomplete_frame_logged = true;
-      REXGPU_WARN(
-          "Skipping Vulkan frame presentation due to async placeholder draw "
-          "usage in this frame");
+      REXGPU_WARN("Skipping Vulkan frame presentation while a graphics pipeline is compiling");
     }
     EndSubmission(true);
     return;
@@ -3891,21 +3886,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // cache), translating the shaders - doing this now to obtain the used
   // textures.
   VkPipeline pipeline;
-  void* pipeline_handle = nullptr;
-  if (!pipeline_cache_->ConfigurePipeline(vertex_shader_translation, pixel_shader_translation,
-                                          primitive_processing_result, normalized_depth_control,
-                                          normalized_color_mask,
-                                          render_target_cache_->last_update_render_pass_key(),
-                                          pipeline, pipeline_layout_provider, &pipeline_handle)) {
+  const auto pipeline_status = pipeline_cache_->ConfigurePipeline(
+      vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
+      normalized_depth_control, normalized_color_mask,
+      render_target_cache_->last_update_render_pass_key(), pipeline, pipeline_layout_provider);
+  if (pipeline_status == VulkanPipelineCache::PipelineStatus::kFailed) {
     return draw_fail("configure_pipeline");
   }
-  bool pipeline_is_placeholder = false;
-  // Reload the current handle state to observe async hot-swap completions that
-  // may happen between pipeline configuration and binding.
-  pipeline_cache_->GetPipelineAndLayoutByHandle(pipeline_handle, pipeline, pipeline_layout_provider,
-                                                &pipeline_is_placeholder);
-  if (REXCVAR_GET(async_shader_compilation) && pipeline_is_placeholder) {
-    frame_used_async_placeholder_pipeline_ = true;
+  if (pipeline_status == VulkanPipelineCache::PipelineStatus::kPending) {
+    frame_skipped_pending_draw_ = true;
+    return true;
+  }
+  if (pipeline_status == VulkanPipelineCache::PipelineStatus::kUnavailable) {
     return true;
   }
   if (pipeline == VK_NULL_HANDLE || pipeline_layout_provider == nullptr) {
@@ -5240,7 +5232,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     frame_open_ = true;
-    frame_used_async_placeholder_pipeline_ = false;
+    frame_skipped_pending_draw_ = false;
 
     // Reset bindings that depend on transient data.
     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
