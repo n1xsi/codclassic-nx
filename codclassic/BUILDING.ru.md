@@ -20,6 +20,18 @@ MP-модули (cod_mp.xex, *_mp.xdl) пока не нужны: в порт в�
 Запуск: из Homebrew Menu в режиме title takeover (зажать R при запуске любой игры) или через форвардер.
 Из альбома приложение не получит достаточно памяти.
 
+## Текстуры для портативного режима
+
+Чтобы снизить детализацию текстур на одну ступень, соберите пакет из корня репозитория.
+
+```sh
+python3 -m zipfile -c zz_handheld_textures.pk3 codclassic/config/handheld/autoexec.cfg
+```
+
+Скопируйте `zz_handheld_textures.pk3` в `sdmc:/switch/codclassic/game_root/main/` и перезапустите игру.
+В игровом логе появятся `CODCLASSIC_HANDHELD_TEXTURES_V1`, `picmip: 1` и `picmip2: 1`.
+Пока пакет установлен, эти настройки действуют и в доке. Для возврата к обычным текстурам удалите пакет и перезапустите игру.
+
 ## Как собиралось (облачный контейнер Ubuntu 24.04, 2 ядра, 7 ГБ)
 
 1. devkitA64 + libnx + портлибы: слои образа `devkitpro/devkita64` с Docker Hub, распакованные в `/opt/devkitpro`
