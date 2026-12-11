@@ -806,9 +806,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   // Pipeline layout of the current guest graphics pipeline.
   const PipelineLayout* current_guest_graphics_pipeline_layout_;
   VkDescriptorBufferInfo
-      current_constant_buffer_infos_[SpirvShaderTranslator::kConstantBufferCount];
-  // Whether up-to-date data has been written to constant (uniform) buffers, and
-  // the buffer infos in current_constant_buffer_infos_ point to them.
+      current_constant_buffer_infos_[SpirvShaderTranslator::kConstantBufferCount] = {};
+  uint32_t current_constant_buffer_offsets_[SpirvShaderTranslator::kConstantBufferCount];
+  // Whether the per-binding upload and its dynamic offset are up to date.
   uint32_t current_constant_buffers_up_to_date_;
   VkDescriptorSet current_graphics_descriptor_sets_[SpirvShaderTranslator::kDescriptorSetCount];
   // Whether descriptor sets in current_graphics_descriptor_sets_ point to

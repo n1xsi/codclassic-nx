@@ -284,7 +284,6 @@ class VulkanPresenter final : public Presenter {
       VkSemaphore acquire_semaphore() const { return acquire_semaphore_; }
       // present_esperar_adquisicion_en_cpu (vulkan_presenter.cpp).
       VkFence acquire_fence() const { return acquire_fence_; }
-      VkSemaphore present_semaphore() const { return present_semaphore_; }
       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
       VkCommandBuffer draw_command_buffer() const { return draw_command_buffer_; }
 
@@ -296,7 +295,6 @@ class VulkanPresenter final : public Presenter {
       const VulkanDevice* vulkan_device_;
       VkSemaphore acquire_semaphore_ = VK_NULL_HANDLE;
       VkFence acquire_fence_ = VK_NULL_HANDLE;
-      VkSemaphore present_semaphore_ = VK_NULL_HANDLE;
       VkCommandPool draw_command_pool_ = VK_NULL_HANDLE;
       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
     };
@@ -357,11 +355,10 @@ class VulkanPresenter final : public Presenter {
     };
 
     struct SwapchainFramebuffer {
-      SwapchainFramebuffer(VkImageView image_view, VkFramebuffer framebuffer)
-          : image_view(image_view), framebuffer(framebuffer) {}
-
       VkImageView image_view;
       VkFramebuffer framebuffer;
+      // Reacquiring this image orders the next signal after its previous present wait.
+      VkSemaphore present_semaphore;
     };
 
     explicit PaintContext(const VulkanDevice* const vulkan_device)
