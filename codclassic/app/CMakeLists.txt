@@ -23,7 +23,8 @@ endif()
 rexglue_setup_target(codclassic GPU_PLUGINS xenos)
 
 # Runtime thunks for imports between game modules (x360shared.xdl exports)
-target_sources(codclassic_recomp PRIVATE src/guest_imports_default.cpp src/codclassic_guards.cpp src/codclassic_perf.cpp)
+target_sources(codclassic_recomp PRIVATE src/guest_imports_default.cpp src/codclassic_guards.cpp
+    src/codclassic_perf.cpp src/codclassic_input.cpp)
 if(TARGET codclassic_cgame_sp)
     target_sources(codclassic_cgame_sp PRIVATE src/guest_imports_cgame_sp.cpp)
 endif()
