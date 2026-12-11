@@ -152,7 +152,8 @@ X_STATUS Entry::Rename(const std::filesystem::path& file_path) {
   const std::string guest_path = rex::string::utf8_join_guest_paths(path_parts);
   absolute_path_ = rex::string::utf8_join_guest_paths(device_->mount_path(), guest_path);
   path_ = guest_path;
-  name_ = rex::path_to_utf8(file_path.filename());
+  // Backslashes in the guest path are ordinary filename characters on Horizon and POSIX.
+  name_ = rex::string::utf8_find_name_from_guest_path(guest_path);
   return X_STATUS_SUCCESS;
 }
 
