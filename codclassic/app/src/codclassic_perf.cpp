@@ -20,7 +20,7 @@
 //   sub_8221BE40  D3DDevice_BeginTiling(device, flags, count = 3, rects = 0x82FAE8B4, ...), called each
 //                 frame from sub_82194120 and sub_82194458.
 //
-// Hooks: before sub_82191138 the three rects are made full screen; its two surface creations get
+// Before sub_82191138 the three rects are made full screen; its two surface creations get
 // multisample 0; BeginTiling gets one rect. The resolve at the end of tiling then copies one
 // full-screen band instead of three thirds.
 
@@ -32,19 +32,52 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
 
+#if REX_PLATFORM_SWITCH
+#include <rex/ui/switch_saltynx.h>
+#include <switch.h>
+extern "C" void RexSwitchPerfResolution(unsigned width, unsigned height);
+#endif
+
 REXCVAR_DEFINE_BOOL(codclassic_msaa, false, "Call of Duty Classic",
                     "Original 4x MSAA with predicated tiling (three passes per frame; slow on Switch)");
 
+REXCVAR_DEFINE_BOOL(codclassic_handheld_540p, REX_PLATFORM_SWITCH, "Call of Duty Classic",
+                    "Render the single-sample scene at 540p in handheld mode at renderer startup");
+
 namespace {
+constexpr uint32_t kPresentParameters = 0x82FC2910;  // D3DPRESENT_PARAMETERS in sub_82191730
 constexpr uint32_t kTileRects = 0x82FAE8B4;  // 3 x {x1, y1, x2, y2}
 constexpr uint32_t kTileCount = 3;
-constexpr uint32_t kFullHeight = 720;
 constexpr uint32_t kPackedClearEnabled = 0x82275764;
+
+bool UseHandheld540p() {
+#if REX_PLATFORM_SWITCH
+  if (rex::ui::switch_saltynx::ModoBase(appletGetOperationMode() == AppletOperationMode_Console)) {
+    return false;
+  }
+#endif
+  return REXCVAR_GET(codclassic_handheld_540p) && !REXCVAR_GET(codclassic_msaa);
+}
 }  // namespace
 
+extern "C" REX_FUNC(__imp__sub_822121B0);
 extern "C" REX_FUNC(__imp__sub_82191138);
 extern "C" REX_FUNC(__imp__sub_82216F38);
 extern "C" REX_FUNC(__imp__sub_8221BE40);
+
+// The renderer uses these dimensions for the back buffer, resolve textures, viewport and HUD.
+// They must already match when the game creates its D3D device.
+REX_HOOK_RAW(sub_822121B0) {
+  if (ctx.r7.u32 == kPresentParameters && UseHandheld540p()) {
+    const uint32_t width = REX_LOAD_U32(kPresentParameters);
+    const uint32_t height = REX_LOAD_U32(kPresentParameters + 4);
+    if ((width == 1280 || width == 960) && height == 720) {
+      REX_STORE_U32(kPresentParameters, width * 3 / 4);
+      REX_STORE_U32(kPresentParameters + 4, 540);
+    }
+  }
+  __imp__sub_822121B0(ctx, base);
+}
 
 REX_HOOK_RAW(sub_82191138) {
   const bool msaa = REXCVAR_GET(codclassic_msaa);
@@ -52,19 +85,22 @@ REX_HOOK_RAW(sub_82191138) {
   // that transfers color and depth in both directions. Zero selects the guest's native-size
   // rectangle clear at 0x8221AD64. Restore the original flag (1) when initializing 4x MSAA.
   REX_STORE_U32(kPackedClearEnabled, msaa ? 1u : 0u);
+  const uint32_t width = REX_LOAD_U32(kPresentParameters);
+  const uint32_t height = REX_LOAD_U32(kPresentParameters + 4);
+#if REX_PLATFORM_SWITCH
+  RexSwitchPerfResolution(width, height);
+#endif
   if (!msaa) {
-    // Width as the game chose it (1280, or 960 for 4:3), full height, the same rect three times so
-    // that every reader of the table (sub_82191078 takes the largest) sees one full-screen tile.
-    const uint32_t width = REX_LOAD_U32(kTileRects + 8);
+    // sub_82191078 chooses the largest tile. Give all three the back buffer's actual extent.
     for (uint32_t i = 0; i < kTileCount; ++i) {
       const uint32_t r = kTileRects + 16 * i;
       REX_STORE_U32(r + 0, 0);
       REX_STORE_U32(r + 4, 0);
       REX_STORE_U32(r + 8, width);
-      REX_STORE_U32(r + 12, kFullHeight);
+      REX_STORE_U32(r + 12, height);
     }
     REXLOG_INFO("codclassic: rendering {}x{} without MSAA tiling (codclassic_msaa = false), "
-                "single-sample clears", width, kFullHeight);
+                "single-sample clears", width, height);
   }
   __imp__sub_82191138(ctx, base);
 }

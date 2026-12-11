@@ -48,14 +48,9 @@ bool Accessible(uint8_t* base, uint32_t address, bool write) {
   // (0x831Cxxxx) and their metadata does not say "committed" for it: checking them rejected every
   // world surface (log 037: 262145 skipped, broken geometry in the second mission).
   if (heap && !physical && address < 0x80000000u) {
-    // Virtual heaps (0x00000000-0x7FFFFFFF, 0x8xxxxxxx image) have reliable page metadata, unlike the
-    // physical mirrors: the page must be committed, and writable for a write.
-    rex::memory::HeapAllocationInfo info{};
-    if (!heap->QueryRegionInfo(address & ~0xFFFu, &info) ||
-        !(info.state & rex::memory::kMemoryAllocationCommit)) {
-      return false;
-    }
-    if (write && !(info.protect & rex::memory::kMemoryProtectWrite)) {
+    // Range checks each page. Computing the size of its enclosing region here would
+    // rescan the game hunk for every surface in the draw list.
+    if (!heap->IsPageCommitted(address, write ? rex::memory::kMemoryProtectWrite : 0u)) {
       return false;
     }
   }
